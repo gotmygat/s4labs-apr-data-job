@@ -1,0 +1,61 @@
+name: APR data refresh
+
+# Reads Base and rewrites apps/apr/data/*.json in the site repository, then pushes one commit
+# to its main branch, which redeploys apr.s4labs.xyz. Each run also reaches one more week back
+# in the trade history until it is complete. Change the cron line to refresh more or less often.
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apr-data
+  cancel-in-progress: false
+
+jobs:
+  index:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out the site repository
+        env:
+          DEPLOY_KEY: ${{ secrets.S4LABS_DEPLOY_KEY }}
+        run: |
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$DEPLOY_KEY" > "$HOME/.ssh/site_key"
+          chmod 600 "$HOME/.ssh/site_key"
+          ssh-keyscan -t ed25519 github.com >> "$HOME/.ssh/known_hosts" 2>/dev/null
+          GIT_SSH_COMMAND="ssh -i $HOME/.ssh/site_key -o IdentitiesOnly=yes" git clone --depth 20 git@github.com:gotmygat/s4labs.git site
+          # The key is removed again until the push, so the indexer and its packages never see it.
+          rm -f "$HOME/.ssh/site_key"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: Install the APR app only
+        working-directory: site
+        run: npm ci --workspace apps/apr --include-workspace-root --ignore-scripts --no-audit --no-fund
+      - name: Index Base
+        working-directory: site
+        run: npm run index --workspace apps/apr
+      - name: Push the data if it changed
+        working-directory: site
+        env:
+          DEPLOY_KEY: ${{ secrets.S4LABS_DEPLOY_KEY }}
+        run: |
+          git add apps/apr/data
+          if git diff --cached --quiet; then
+            echo "No change."
+            exit 0
+          fi
+          git config user.name "s4labs-apr-data-job"
+          git config user.email "49083413+gotmygat@users.noreply.github.com"
+          git commit -q -m "APR data refresh"
+          printf '%s\n' "$DEPLOY_KEY" > "$HOME/.ssh/site_key"
+          chmod 600 "$HOME/.ssh/site_key"
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/site_key -o IdentitiesOnly=yes"
+          git pull -q --rebase origin main
+          git push -q origin HEAD:main
+          rm -f "$HOME/.ssh/site_key"
