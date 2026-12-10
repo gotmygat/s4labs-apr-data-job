@@ -10,6 +10,8 @@ on:
 
 permissions:
   contents: read
+  # Only to open an issue when a run fails, so the failure reaches the owner by email.
+  issues: write
 
 concurrency:
   group: apr-data
@@ -40,7 +42,10 @@ jobs:
       - name: Index Base
         working-directory: site
         run: npm run index --workspace apps/apr
+      # Runs even if indexing failed part way: the indexer only writes files that passed its checks,
+      # so a fresh leaderboard still ships when the history stage fails.
       - name: Push the data if it changed
+        if: ${{ !cancelled() }}
         working-directory: site
         env:
           DEPLOY_KEY: ${{ secrets.S4LABS_DEPLOY_KEY }}
@@ -59,3 +64,24 @@ jobs:
           git pull -q --rebase origin main
           git push -q origin HEAD:main
           rm -f "$HOME/.ssh/site_key"
+      - name: Open an issue when the refresh fails
+        if: ${{ failure() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          TITLE="APR data refresh is failing"
+          OPEN=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "in:title \"$TITLE\"" --json number --jq '.[0].number')
+          if [ -n "$OPEN" ]; then
+            gh issue comment "$OPEN" -R "$GITHUB_REPOSITORY" --body "Failed again: $RUN_URL"
+          else
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$TITLE" --body "The scheduled refresh failed, so apr.s4labs.xyz is showing older data. Run: $RUN_URL. Close this issue once a run succeeds."
+          fi
+      - name: Close the failure issue once a run succeeds
+        if: ${{ success() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for n in $(gh issue list -R "$GITHUB_REPOSITORY" --state open --search 'in:title "APR data refresh is failing"' --json number --jq '.[].number'); do
+            gh issue close "$n" -R "$GITHUB_REPOSITORY" --comment "Refresh is working again."
+          done
